@@ -1,11 +1,11 @@
 {
   "name": "TimeTree Clone",
   "short_name": "カレンダー",
-  "description": "今日の予定を確認・通知するアプリ",
+  "description": "24時間前通知機能つき共有カレンダーアプリ",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#ffffff",
-  "theme_color": "#10B981",
+  "theme_color": "#059669",
   "icons": [
     {
       "src": "/icon-192.png",

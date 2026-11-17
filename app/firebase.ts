@@ -1,7 +1,7 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getAuth } from "firebase/auth";
 import { getFirestore } from "firebase/firestore";
-import { getMessaging, getToken, isSupported } from "firebase/messaging"; // インポートを追加
+import { getMessaging, getToken, isSupported } from "firebase/messaging";
 
 const firebaseConfig = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
@@ -30,11 +30,9 @@ export const requestNotificationPermission = async () => {
     const permission = await Notification.requestPermission();
     if (permission === "granted") {
       const messaging = getMessaging(app);
-      // getTokenを修正
-      // Firebase Consoleで取得したVAPID鍵（長い文字列）をここに貼り付けます
       const token = await getToken(messaging, { 
-  vapidKey: "BOCGH7XgbMM4FyVNQCSiub34qxtIU43hU_xGNx0ZuPWApvCYW49DBts8Bi8eODjyUCpZhRU1xufwcxB61eXLzT8" 
-});
+        vapidKey: "BOCGH7XgbMM4FyVNQCSiub34qxtIU43hU_xGNx0ZuPWApvCYW49DBts8Bi8eODjyUCpZhRU1xufwcxB61eXLzT8" 
+      });
       return token;
     } else {
       console.log("通知の権限が拒否されました。");

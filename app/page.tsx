@@ -1,28 +1,28 @@
 "use client";
 
-import { useState, useEffect } from "react";
-// ★ firebase.ts から requestNotificationPermission を読み込み
-import { auth, db, requestNotificationPermission } from "./firebase";
-import { 
-  createUserWithEmailAndPassword, 
-  signInWithEmailAndPassword, 
-  signOut, 
+import { useState, useEffect, useMemo } from "react";
+import { auth, db } from "@/app/firebase";
+import { getMessaging, getToken } from "firebase/messaging";
+import {
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signOut,
   onAuthStateChanged,
   updateProfile,
-  User
+  User,
 } from "firebase/auth";
-import { 
-  collection, 
-  addDoc, 
-  query, 
-  where, 
-  onSnapshot, 
-  deleteDoc, 
+import {
+  collection,
+  addDoc,
+  query,
+  where,
+  onSnapshot,
+  deleteDoc,
   updateDoc,
-  doc, orderBy,
+  doc,
+  setDoc,
   serverTimestamp,
 } from "firebase/firestore";
-import { UserRoundIcon } from "lucide-react";
 
 interface CalendarEvent {
   id: string;
@@ -37,7 +37,18 @@ interface CalendarEvent {
   userId: string;
   userEmail: string;
   displayName?: string;
+  notified?: boolean;
+  notifyOffsetHours?: number; // 通知のオフセット（時間）
+  createdAt?: { toMillis?: () => number } | null;
 }
+
+const toDateStr = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+const parseDateStr = (s: string) => {
+  const [y, m, d] = s.split("-").map(Number);
+  return new Date(y, m - 1, d);
+};
 
 export default function Home() {
   const [user, setUser] = useState<User | null>(null);
@@ -47,76 +58,13 @@ export default function Home() {
   const [isSignUp, setIsSignUp] = useState(false);
   const [message, setMessage] = useState("");
 
-  // ユーザー表示名設定
   const [displayNameInput, setDisplayNameInput] = useState("");
   const [isEditingName, setIsEditingName] = useState(false);
 
   const [mode, setMode] = useState<"private" | "shared">("private");
-  const [events, setEvents] = useState<CalendarEvent[]>([]);
-  
-  // 初期値として「今日」の日付を自動取得してセット
-  const today = new Date();
-  const [currentDate, setCurrentDate] = useState(new Date(today.getFullYear(), today.getMonth(), 1));
-  const [selectedDay, setSelectedDay] = useState<number>(today.getDate());
-  const [showModal, setShowModal] = useState(false);
+  const [sharedEvents, setSharedEvents] = useState<CalendarEvent[]>([]);
+  const [privateEvents, setPrivateEvents] = useState<CalendarEvent[]>([]);
 
-  // 編集モード管理
-  const [editingEventId, setEditingEventId] = useState<string | null>(null);
-
-  // フォーム用 (時間指定タイプ・開始・終了時間・タイトル)
-  const [timeType, setTimeType] = useState<"normal" | "allDay" | "pending">("normal");
-  const [title, setTitle] = useState("");
-  const [startTime, setStartTime] = useState("10:00");
-  const [endTime, setEndTime] = useState("12:00");
-　const [startDate, setStartDate] = useState("");
-  const [endDate, setEndDate] = useState("");
-  const [isRange, setIsRange] = useState(false);
-
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
-      setUser(currentUser);
-      if (currentUser?.displayName) {
-        setDisplayNameInput(currentUser.displayName);
-      }
-      // ★ ユーザーがログインしている場合、プッシュ通知の許可要求＆トークン保存を実行
-     if (currentUser) {
-  requestNotificationPermission();
-}
-      setLoading(false);
-    });
-
-    return () => unsubscribe();
-  }, []);
-
-  // Service Worker の登録 & Web通知の許可確認
-  useEffect(() => {
-    if ("serviceWorker" in navigator && "Notification" in window) {
-      navigator.serviceWorker.register("/sw.js").then((reg) => {
-        console.log("Service Worker registered:", reg);
-      }).catch((err) => {
-        console.error("Service Worker registration failed:", err);
-      });
-
-      if (Notification.permission === "default") {
-        Notification.requestPermission();
-      }
-    }
-  }, []);
-
- useEffect(() => {
-    const q = query(collection(db, "events"), orderBy("createdAt", "desc"));
-
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const fetchedEvents: CalendarEvent[] = snapshot.docs.map((doc) => ({
-        id: doc.id,
-        ...doc.data(),
-      })) as CalendarEvent[];
-      setEvents(fetchedEvents);
-    });
-
-    return () => unsubscribe();
-  }, []);
-   
   const handleAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     setMessage("");
@@ -133,6 +81,150 @@ export default function Home() {
       setMessage(`エラー: ${error.message}`);
     }
   };
+
+  useEffect(() => {
+    if (!user) {
+      setSharedEvents([]);
+      setPrivateEvents([]);
+      return;
+    }
+
+    const sharedQuery = query(collection(db, "events"), where("type", "==", "shared"));
+    const unsubShared = onSnapshot(sharedQuery, (snapshot) => {
+      const list = snapshot.docs.map((docSnap) => ({
+        id: docSnap.id,
+        ...docSnap.data(),
+      })) as CalendarEvent[];
+      setSharedEvents(list);
+    });
+
+    const privateQuery = query(
+      collection(db, "events"),
+      where("type", "==", "private"),
+      where("userId", "==", user.uid)
+    );
+    const unsubPrivate = onSnapshot(privateQuery, (snapshot) => {
+      const list = snapshot.docs.map((docSnap) => ({
+        id: docSnap.id,
+        ...docSnap.data(),
+      })) as CalendarEvent[];
+      setPrivateEvents(list);
+    });
+
+    return () => {
+      unsubShared();
+      unsubPrivate();
+    };
+  }, [user]);
+
+  const events = useMemo(() => {
+    const all = [...sharedEvents, ...privateEvents];
+    return all.sort(
+      (a, b) => (b.createdAt?.toMillis?.() ?? Number.MAX_SAFE_INTEGER) - (a.createdAt?.toMillis?.() ?? Number.MAX_SAFE_INTEGER)
+    );
+  }, [sharedEvents, privateEvents]);
+
+  const today = new Date();
+  const [currentDate, setCurrentDate] = useState(new Date(today.getFullYear(), today.getMonth(), 1));
+  const [selectedDay, setSelectedDay] = useState<number>(today.getDate());
+  const [showModal, setShowModal] = useState(false);
+
+  const [editingEventId, setEditingEventId] = useState<string | null>(null);
+
+  const [timeType, setTimeType] = useState<"normal" | "allDay" | "pending">("normal");
+  const [title, setTitle] = useState("");
+  const [startTime, setStartTime] = useState("10:00");
+  const [endTime, setEndTime] = useState("12:00");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [isRange, setIsRange] = useState(false);
+  
+  // 新規追加：通知タイミングの選択ステート（デフォルト24時間前 = 24）
+  const [notifyHoursBefore, setNotifyHoursBefore] = useState<number>(24);
+
+  useEffect(() => {
+    if (typeof window !== "undefined" && "serviceWorker" in navigator) {
+      navigator.serviceWorker
+        .register("/firebase-messaging-sw.js")
+        .then((registration) => {
+          console.log("Service Worker 登録成功:", registration);
+          registration.update();
+        })
+        .catch((err) => {
+          console.error("Service Worker 登録失敗:", err);
+        });
+    }
+  }, []);
+
+  const saveMessagingToken = async (userId: string) => {
+    try {
+      if (!("serviceWorker" in navigator) || !("Notification" in window)) return;
+      const permission = await Notification.requestPermission();
+      if (permission !== "granted") return;
+
+      const messaging = getMessaging();
+      const registration = await navigator.serviceWorker.ready;
+      const currentToken = await getToken(messaging, {
+        vapidKey: process.env.NEXT_PUBLIC_VAPID_KEY,
+        serviceWorkerRegistration: registration,
+      });
+
+      if (currentToken) {
+        await setDoc(
+          doc(db, "users", userId),
+          { fcmToken: currentToken, updatedAt: serverTimestamp() },
+          { merge: true }
+        );
+      }
+    } catch (error) {
+      console.error("FCMトークン取得失敗:", error);
+    }
+  };
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      if (currentUser?.displayName) {
+        setDisplayNameInput(currentUser.displayName);
+      }
+      setLoading(false);
+      if (currentUser) {
+        saveMessagingToken(currentUser.uid);
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // フォアグラウンド用通知タイマー
+  useEffect(() => {
+    if (!user) return;
+
+    const interval = setInterval(() => {
+      const now = new Date().getTime();
+
+      events.forEach(async (evt) => {
+        const notifyAtMillis = (evt as any).notifyAt?.toMillis?.() || 
+                              (evt as any).notifyAt ? new Date((evt as any).notifyAt).getTime() : null;
+
+        if (notifyAtMillis && !evt.notified && now >= notifyAtMillis) {
+          if ("Notification" in window && Notification.permission === "granted") {
+            new Notification(`⏰ 予定のリマインド`, {
+              body: `「${evt.title}」の予定が近づいています。`,
+              icon: "/icon-192.png",
+            });
+
+            try {
+              await updateDoc(doc(db, "events", evt.id), { notified: true });
+            } catch (err) {
+              console.error("通知済みフラグの更新に失敗:", err);
+            }
+          }
+        }
+      });
+    }, 30000);
+
+    return () => clearInterval(interval);
+  }, [user, events]);
 
   const handleUpdateDisplayName = async () => {
     if (!user || !displayNameInput.trim()) return;
@@ -166,12 +258,20 @@ export default function Home() {
     setTitle("");
     setStartTime("10:00");
     setEndTime("12:00");
+    setIsRange(false);
+    setStartDate("");
+    setEndDate("");
+    setNotifyHoursBefore(24); // デフォルト24時間前
     setShowModal(true);
   };
 
   const openEditModal = (evt: CalendarEvent) => {
     setEditingEventId(evt.id);
     setTitle(evt.title);
+    setIsRange(false);
+    setStartDate("");
+    setEndDate("");
+    setNotifyHoursBefore(evt.notifyOffsetHours ?? 24);
     if (evt.isAllDay) {
       setTimeType("allDay");
     } else if (evt.isPending) {
@@ -184,55 +284,86 @@ export default function Home() {
     setShowModal(true);
   };
 
-const handleSaveEvent = async (e: React.FormEvent) => {
+  const handleSaveEvent = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim() || !user) return;
 
-    // 時間表示の整形
     let timeDisplay = "";
     if (timeType === "allDay") timeDisplay = "終日";
     else if (timeType === "pending") timeDisplay = "時間未定";
     else timeDisplay = `${startTime}～${endTime}`;
 
-    const eventData = {
+    const baseData = {
       title,
       startTime: timeType === "normal" ? startTime : null,
       endTime: timeType === "normal" ? endTime : null,
       time: timeDisplay,
       isAllDay: timeType === "allDay",
       isPending: timeType === "pending",
-      type: mode,
-      userId:user.uid,//
-      userEmail:user.email,
-      displayName: user.displayName || user.email?.split("@")[0] || "ゲスト",
-      createdAt: serverTimestamp(),
+      notifyOffsetHours: Number(notifyHoursBefore),
     };
 
     try {
       if (editingEventId) {
-        // 編集時
-        await updateDoc(doc(db, "events", editingEventId), eventData);
-      } else {
-        // 新規作成時
-        if (isRange && startDate && endDate) {
-          // ★ 期間指定の場合：開始日から終了日まで1日ずつループして保存
-          let current = new Date(startDate);
-          const last = new Date(endDate);
+        // 編集時はnotifyAtも再計算
+        // （簡易的に日付ベースで再計算）
+        const eventDoc = events.find(ev => ev.id === editingEventId);
+        const targetDateStr = eventDoc ? eventDoc.date : `${year}-${String(month + 1).padStart(2, "0")}-${String(selectedDay).padStart(2, "0")}`;
+        const eventTime = new Date(targetDateStr);
+        const notifyTime = new Date(eventTime.getTime() - Number(notifyHoursBefore) * 60 * 60 * 1000);
 
+        await updateDoc(doc(db, "events", editingEventId), {
+          ...baseData,
+          notifyAt: notifyTime,
+        });
+      } else {
+        const newData = {
+          ...baseData,
+          type: mode,
+          userId: user.uid,
+          userEmail: user.email,
+          displayName: user.displayName || user.email?.split("@")[0] || "ゲスト",
+          createdAt: serverTimestamp(),
+        };
+
+        if (isRange) {
+          if (!startDate || !endDate) {
+            alert("開始日と終了日を入力してください");
+            return;
+          }
+          const current = parseDateStr(startDate);
+          const last = parseDateStr(endDate);
+          if (current > last) {
+            alert("終了日は開始日以降にしてください");
+            return;
+          }
+          const writes: Promise<unknown>[] = [];
           while (current <= last) {
-            const formatted = current.toISOString().split("T")[0];
-            await addDoc(collection(db, "events"), {
-              ...eventData,
-              date: formatted,
-            });
+            const formattedDate = toDateStr(current);
+            const eventTime = new Date(formattedDate);
+            const notifyTime = new Date(eventTime.getTime() - Number(notifyHoursBefore) * 60 * 60 * 1000);
+
+            writes.push(
+              addDoc(collection(db, "events"), {
+                ...newData,
+                date: formattedDate,
+                notifyAt: notifyTime,
+                notified: false,
+              })
+            );
             current.setDate(current.getDate() + 1);
           }
+          await Promise.all(writes);
         } else {
-          // 通常（単日）の場合
           const formattedDate = `${year}-${String(month + 1).padStart(2, "0")}-${String(selectedDay).padStart(2, "0")}`;
+          const eventTime = new Date(formattedDate);
+          const notifyTime = new Date(eventTime.getTime() - Number(notifyHoursBefore) * 60 * 60 * 1000);
+
           await addDoc(collection(db, "events"), {
-            ...eventData,
+            ...newData,
             date: formattedDate,
+            notifyAt: notifyTime,
+            notified: false,
           });
         }
       }
@@ -240,9 +371,12 @@ const handleSaveEvent = async (e: React.FormEvent) => {
       setShowModal(false);
       setTitle("");
       setEditingEventId(null);
-      setIsRange(false); // リセット
+      setIsRange(false);
+      setStartDate("");
+      setEndDate("");
     } catch (error) {
       console.error("予定保存エラー:", error);
+      alert("予定の保存に失敗しました");
     }
   };
 
@@ -262,12 +396,12 @@ const handleSaveEvent = async (e: React.FormEvent) => {
         <h2 style={{ textAlign: "center", marginBottom: "20px" }}>{isSignUp ? "新規アカウント登録" : "ログイン"}</h2>
         <form onSubmit={handleAuth} style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
           {isSignUp && (
-            <input 
-              type="text" 
-              value={displayNameInput} 
-              onChange={(e) => setDisplayNameInput(e.target.value)} 
-              placeholder="お名前（表示名/略称）" 
-              style={{ padding: "12px", borderRadius: "8px", border: "1px solid #cbd5e1" }} 
+            <input
+              type="text"
+              value={displayNameInput}
+              onChange={(e) => setDisplayNameInput(e.target.value)}
+              placeholder="お名前（表示名/略称）"
+              style={{ padding: "12px", borderRadius: "8px", border: "1px solid #cbd5e1" }}
             />
           )}
           <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required placeholder="メールアドレス" style={{ padding: "12px", borderRadius: "8px", border: "1px solid #cbd5e1" }} />
@@ -287,22 +421,13 @@ const handleSaveEvent = async (e: React.FormEvent) => {
   }
 
   const selectedDateStr = `${year}-${String(month + 1).padStart(2, "0")}-${String(selectedDay).padStart(2, "0")}`;
-  const selectedDayEvents = events.filter((e) => {
-  // 日付が一致しているか確認
-  const isDateMatch = e.date === selectedDateStr;
-  if (!isDateMatch) return false;
 
-  // ★ 追加：現在選択しているタブ（mode）によって表示を完全に切り替える
-  if (mode === "private") {
-    // プライベートタブのときは「自分のプライベート予定」だけを表示
-    return e.type === "private" && user && e.userId === user.uid;
-  } else if (mode === "shared") {
-    // 共有カレンダータブのときは「共有予定」だけを表示
+  const isVisibleEvent = (e: CalendarEvent) => {
+    if (mode === "private") return e.type === "private" && e.userId === user.uid;
     return e.type === "shared";
-  }
+  };
 
-  return false;
-});
+  const selectedDayEvents = events.filter((e) => e.date === selectedDateStr && isVisibleEvent(e));
 
   const realToday = new Date();
   const isTodayInView = realToday.getFullYear() === year && realToday.getMonth() === month;
@@ -315,11 +440,11 @@ const handleSaveEvent = async (e: React.FormEvent) => {
         <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
           {isEditingName ? (
             <div style={{ display: "flex", gap: "4px" }}>
-              <input 
-                type="text" 
-                value={displayNameInput} 
-                onChange={(e) => setDisplayNameInput(e.target.value)} 
-                placeholder="表示名を入力" 
+              <input
+                type="text"
+                value={displayNameInput}
+                onChange={(e) => setDisplayNameInput(e.target.value)}
+                placeholder="表示名を入力"
                 style={{ padding: "4px 8px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "13px" }}
               />
               <button onClick={handleUpdateDisplayName} style={{ padding: "4px 8px", backgroundColor: "#059669", color: "white", border: "none", borderRadius: "6px", fontSize: "12px", cursor: "pointer" }}>保存</button>
@@ -353,10 +478,10 @@ const handleSaveEvent = async (e: React.FormEvent) => {
                 {month + 1}月
               </h1>
               <div style={{ display: "flex", gap: "2px" }}>
-                <button onClick={prevMonth} style={{ background: "none", border: "none", cursor: "pointer", fontSize: "16px", padding: "2px 6px", color: "#475569" }}>&lt;</button>
-                <button onClick={nextMonth} style={{ background: "none", border: "none", cursor: "pointer", fontSize: "16px", padding: "2px 6px", color: "#475569" }}>&gt;</button>
+                <button onClick={prevMonth} style={{ background: "none", border: "none", cursor: "pointer", fontSize: "16px", padding: "2px 6px", color: "#475569" }}>◀</button>
+                <button onClick={nextMonth} style={{ background: "none", border: "none", cursor: "pointer", fontSize: "16px", padding: "2px 6px", color: "#475569" }}>▶</button>
               </div>
-              <button 
+              <button
                 onClick={goToToday}
                 style={{ padding: "3px 8px", backgroundColor: "#e2e8f0", color: "#334155", border: "none", borderRadius: "10px", fontSize: "11px", fontWeight: "bold", cursor: "pointer", marginLeft: "4px" }}
               >
@@ -365,7 +490,7 @@ const handleSaveEvent = async (e: React.FormEvent) => {
             </div>
           </div>
 
-          <button 
+          <button
             onClick={openAddModal}
             style={{ padding: "10px 18px", backgroundColor: "#059669", color: "white", border: "none", borderRadius: "20px", fontWeight: "bold", cursor: "pointer", display: "flex", alignItems: "center", gap: "6px", fontSize: "14px" }}
           >
@@ -375,14 +500,14 @@ const handleSaveEvent = async (e: React.FormEvent) => {
 
         {/* モード切り替え */}
         <div style={{ display: "flex", backgroundColor: "#e2e8f0", padding: "4px", borderRadius: "12px" }}>
-          <button 
-            onClick={() => setMode("private")} 
+          <button
+            onClick={() => setMode("private")}
             style={{ flex: 1, padding: "8px", borderRadius: "8px", border: "none", fontWeight: "bold", cursor: "pointer", backgroundColor: mode === "private" ? "white" : "transparent", color: mode === "private" ? "#059669" : "#64748b", boxShadow: mode === "private" ? "0 1px 3px rgba(0,0,0,0.1)" : "none" }}
           >
             プライベート
           </button>
-          <button 
-            onClick={() => setMode("shared")} 
+          <button
+            onClick={() => setMode("shared")}
             style={{ flex: 1, padding: "8px", borderRadius: "8px", border: "none", fontWeight: "bold", cursor: "pointer", backgroundColor: mode === "shared" ? "white" : "transparent", color: mode === "shared" ? "#2563eb" : "#64748b", boxShadow: mode === "shared" ? "0 1px 3px rgba(0,0,0,0.1)" : "none" }}
           >
             共有カレンダー
@@ -410,31 +535,23 @@ const handleSaveEvent = async (e: React.FormEvent) => {
           {Array.from({ length: daysInMonth }).map((_, i) => {
             const dayNum = i + 1;
             const dateStr = `${year}-${String(month + 1).padStart(2, "0")}-${String(dayNum).padStart(2, "0")}`;
-            const hasEvents = events.some((e) => {
-  if (e.date !== dateStr) return false;
-  if (mode === "private") {
-    return e.type === "private" && user && e.userId === user.uid;
-  } else if (mode === "shared") {
-    return e.type === "shared";
-  }
-  return false;
-});
+            const hasEvents = events.some((e) => e.date === dateStr && isVisibleEvent(e));
             const isSelected = selectedDay === dayNum;
             const isRealToday = isTodayInView && dayNum === todayNum;
 
             return (
-              <div 
-                key={dayNum} 
+              <div
+                key={dayNum}
                 onClick={() => setSelectedDay(dayNum)}
                 style={{ display: "flex", flexDirection: "column", alignItems: "center", cursor: "pointer", padding: "6px 0" }}
               >
-                <div style={{ 
-                  width: "36px", 
-                  height: "36px", 
-                  borderRadius: "10px", 
-                  display: "flex", 
-                  alignItems: "center", 
-                  justifyContent: "center", 
+                <div style={{
+                  width: "36px",
+                  height: "36px",
+                  borderRadius: "10px",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
                   fontWeight: isSelected || isRealToday ? "bold" : "500",
                   backgroundColor: isSelected ? "#059669" : "transparent",
                   color: isSelected ? "white" : isRealToday ? "#059669" : "#1e293b",
@@ -469,30 +586,33 @@ const handleSaveEvent = async (e: React.FormEvent) => {
               <div key={evt.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px", backgroundColor: "white", borderRadius: "10px", border: "1px solid #e2e8f0" }}>
                 <div>
                   <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                    <span style={{ 
-                      fontSize: "12px", 
-                      fontWeight: "bold", 
-                      padding: "2px 6px", 
-                      backgroundColor: evt.isAllDay ? "#fef3c7" : evt.isPending ? "#f3e8ff" : "#ecfdf5", 
-                      color: evt.isAllDay ? "#d97706" : evt.isPending ? "#7e22ce" : "#059669", 
-                      borderRadius: "4px" 
+                    <span style={{
+                      fontSize: "12px",
+                      fontWeight: "bold",
+                      padding: "2px 6px",
+                      backgroundColor: evt.isAllDay ? "#fef3c7" : evt.isPending ? "#f3e8ff" : "#ecfdf5",
+                      color: evt.isAllDay ? "#d97706" : evt.isPending ? "#7e22ce" : "#059669",
+                      borderRadius: "4px"
                     }}>
                       ⏰ {evt.time || (evt.startTime && evt.endTime ? `${evt.startTime} 〜 ${evt.endTime}` : "時間指定なし")}
                     </span>
                     <span style={{ fontWeight: "bold", fontSize: "15px" }}>{evt.title}</span>
                   </div>
-                    <span style={{ fontSize: "11px", color: "#64748b", marginTop: "4px", display: "block" }}>
-                      投稿: {evt.displayName || evt.userEmail}
-                    </span>
+                  <span style={{ fontSize: "11px", color: "#64748b", marginTop: "4px", display: "block" }}>
+                    投稿: {evt.displayName || evt.userEmail}
+                    {evt.notifyOffsetHours !== undefined && ` ／ 通知: ${evt.notifyOffsetHours === 0 ? "当日" : evt.notifyOffsetHours >= 24 ? `${evt.notifyOffsetHours / 24}日前` : `${evt.notifyOffsetHours}時間前`}`}
+                  </span>
                 </div>
-                <div style={{ display: "flex", gap: "6px" }}>
-                  <button onClick={() => openEditModal(evt)} style={{ padding: "4px 8px", backgroundColor: "#f1f5f9", color: "#2563eb", border: "none", borderRadius: "6px", cursor: "pointer", fontSize: "12px", fontWeight: "bold" }}>
-                    編集
-                  </button>
-                  <button onClick={() => handleDeleteEvent(evt.id)} style={{ padding: "4px 8px", backgroundColor: "#f1f5f9", color: "#ef4444", border: "none", borderRadius: "6px", cursor: "pointer", fontSize: "12px" }}>
-                    削除
-                  </button>
-                </div>
+                {evt.userId === user.uid && (
+                  <div style={{ display: "flex", gap: "6px" }}>
+                    <button onClick={() => openEditModal(evt)} style={{ padding: "4px 8px", backgroundColor: "#f1f5f9", color: "#2563eb", border: "none", borderRadius: "6px", cursor: "pointer", fontSize: "12px", fontWeight: "bold" }}>
+                      編集
+                    </button>
+                    <button onClick={() => handleDeleteEvent(evt.id)} style={{ padding: "4px 8px", backgroundColor: "#f1f5f9", color: "#ef4444", border: "none", borderRadius: "6px", cursor: "pointer", fontSize: "12px" }}>
+                      削除
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -510,23 +630,23 @@ const handleSaveEvent = async (e: React.FormEvent) => {
               <div>
                 <label style={{ fontSize: "12px", color: "#64748b", display: "block", marginBottom: "6px" }}>時間の指定方法</label>
                 <div style={{ display: "flex", gap: "6px", backgroundColor: "#f1f5f9", padding: "4px", borderRadius: "8px" }}>
-                  <button 
-                    type="button" 
-                    onClick={() => setTimeType("normal")} 
+                  <button
+                    type="button"
+                    onClick={() => setTimeType("normal")}
                     style={{ flex: 1, padding: "6px", fontSize: "12px", fontWeight: "bold", border: "none", borderRadius: "6px", cursor: "pointer", backgroundColor: timeType === "normal" ? "white" : "transparent", color: timeType === "normal" ? "#059669" : "#64748b" }}
                   >
                     時間指定
                   </button>
-                  <button 
-                    type="button" 
-                    onClick={() => setTimeType("allDay")} 
+                  <button
+                    type="button"
+                    onClick={() => setTimeType("allDay")}
                     style={{ flex: 1, padding: "6px", fontSize: "12px", fontWeight: "bold", border: "none", borderRadius: "6px", cursor: "pointer", backgroundColor: timeType === "allDay" ? "white" : "transparent", color: timeType === "allDay" ? "#d97706" : "#64748b" }}
                   >
                     終日
                   </button>
-                  <button 
-                    type="button" 
-                    onClick={() => setTimeType("pending")} 
+                  <button
+                    type="button"
+                    onClick={() => setTimeType("pending")}
                     style={{ flex: 1, padding: "6px", fontSize: "12px", fontWeight: "bold", border: "none", borderRadius: "6px", cursor: "pointer", backgroundColor: timeType === "pending" ? "white" : "transparent", color: timeType === "pending" ? "#7e22ce" : "#64748b" }}
                   >
                     未定
@@ -538,17 +658,17 @@ const handleSaveEvent = async (e: React.FormEvent) => {
                 <div>
                   <label style={{ fontSize: "12px", color: "#64748b", display: "block", marginBottom: "4px" }}>時間（開始 〜 終了）</label>
                   <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                    <input 
-                      type="time" 
-                      value={startTime} 
-                      onChange={(e) => setStartTime(e.target.value)} 
+                    <input
+                      type="time"
+                      value={startTime}
+                      onChange={(e) => setStartTime(e.target.value)}
                       style={{ flex: 1, padding: "10px", borderRadius: "8px", border: "1px solid #cbd5e1", boxSizing: "border-box" }}
                     />
                     <span style={{ color: "#64748b", fontWeight: "bold" }}>〜</span>
-                    <input 
-                      type="time" 
-                      value={endTime} 
-                      onChange={(e) => setEndTime(e.target.value)} 
+                    <input
+                      type="time"
+                      value={endTime}
+                      onChange={(e) => setEndTime(e.target.value)}
                       style={{ flex: 1, padding: "10px", borderRadius: "8px", border: "1px solid #cbd5e1", boxSizing: "border-box" }}
                     />
                   </div>
@@ -557,44 +677,64 @@ const handleSaveEvent = async (e: React.FormEvent) => {
 
               <div>
                 <label style={{ fontSize: "12px", color: "#64748b", display: "block", marginBottom: "4px" }}>タイトル</label>
-                <input 
-                  type="text" 
-                  placeholder="予定のタイトルを入力" 
-                  value={title} 
-                  onChange={(e) => setTitle(e.target.value)} 
+                <input
+                  type="text"
+                  placeholder="予定のタイトルを入力"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
                   required
                   style={{ width: "100%", padding: "10px", borderRadius: "8px", border: "1px solid #cbd5e1", boxSizing: "border-box" }}
                 />
               </div>
-{/* ★ ここ（543行目）に貼り付け！ */}
-             <div style={{ marginBottom: "12px", borderTop: "1px solid #eee", paddingTop: "8px" }}>
-               <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer", fontSize: "14px", fontWeight: "bold", marginBottom: "8px" }}>
-                 <input
-                   type="checkbox"
-                   checked={isRange}
-                   onChange={(e) => setIsRange(e.target.checked)}
-                 />
-                 複数日にわたる予定にする（期間指定）
-               </label>
 
-               {isRange && (
-                 <div style={{ display: "flex", alignItems: "center", gap: "8px", marginTop: "8px" }}>
-                   <input
-                     type="date"
-                     value={startDate}
-                     onChange={(e) => setStartDate(e.target.value)}
-                     style={{ padding: "6px", borderRadius: "4px", border: "1px solid #ccc" }}
-                   />
-                   <span>〜</span>
-                   <input
-                     type="date"
-                     value={endDate}
-                     onChange={(e) => setEndDate(e.target.value)}
-                     style={{ padding: "6px", borderRadius: "4px", border: "1px solid #ccc" }}
-                   />
-                 </div>
-               )}
-             </div>
+              {/* 追加：通知タイミングの選択 */}
+              <div>
+                <label style={{ fontSize: "12px", color: "#64748b", display: "block", marginBottom: "4px" }}>🔔 通知タイミング</label>
+                <select
+                  value={notifyHoursBefore}
+                  onChange={(e) => setNotifyHoursBefore(Number(e.target.value))}
+                  style={{ width: "100%", padding: "10px", borderRadius: "8px", border: "1px solid #cbd5e1", backgroundColor: "white", boxSizing: "border-box" }}
+                >
+                  <option value={1}>1時間前</option>
+                  <option value={3}>3時間前</option>
+                  <option value={12}>12時間前</option>
+                  <option value={24}>24時間前（1日前）</option>
+                  <option value={48}>48時間前（2日前）</option>
+                  <option value={72}>72時間前（3日前）</option>
+                </select>
+              </div>
+
+              {!editingEventId && (
+                <div style={{ marginBottom: "12px", borderTop: "1px solid #eee", paddingTop: "8px" }}>
+                  <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer", fontSize: "14px", fontWeight: "bold", marginBottom: "8px" }}>
+                    <input
+                      type="checkbox"
+                      checked={isRange}
+                      onChange={(e) => setIsRange(e.target.checked)}
+                    />
+                    複数日にわたる予定にする（期間指定）
+                  </label>
+
+                  {isRange && (
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px", marginTop: "8px" }}>
+                      <input
+                        type="date"
+                        value={startDate}
+                        onChange={(e) => setStartDate(e.target.value)}
+                        style={{ padding: "6px", borderRadius: "4px", border: "1px solid #ccc" }}
+                      />
+                      <span>〜</span>
+                      <input
+                        type="date"
+                        value={endDate}
+                        onChange={(e) => setEndDate(e.target.value)}
+                        style={{ padding: "6px", borderRadius: "4px", border: "1px solid #ccc" }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div style={{ display: "flex", gap: "8px", marginTop: "8px" }}>
                 <button type="button" onClick={() => setShowModal(false)} style={{ flex: 1, padding: "10px", border: "none", backgroundColor: "#f1f5f9", color: "#64748b", borderRadius: "8px", fontWeight: "bold", cursor: "pointer" }}>
                   キャンセル
