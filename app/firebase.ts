@@ -29,9 +29,14 @@ export const requestNotificationPermission = async () => {
 
     const permission = await Notification.requestPermission();
     if (permission === "granted") {
+      // Service Workerを明示的に登録・取得して渡す
+      const registration = await navigator.serviceWorker.register("/firebase-messaging-sw.js");
+      await navigator.serviceWorker.ready;
+
       const messaging = getMessaging(app);
-      const token = await getToken(messaging, { 
-        vapidKey: "BOCGH7XgbMM4FyVNQCSiub34qxtIU43hU_xGNx0ZuPWApvCYW49DBts8Bi8eODjyUCpZhRU1xufwcxB61eXLzT8" 
+      const token = await getToken(messaging, {
+        vapidKey: "BOCGH7XgbMM4FyVNQCSiub34qxtIU43hU_xGNx0ZuPWApvCYW49DBts8Bi8eODjyUCpZhRU1xufwcxB61eXLzT8",
+        serviceWorkerRegistration: registration,
       });
       return token;
     } else {

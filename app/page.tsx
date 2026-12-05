@@ -50,6 +50,25 @@ const parseDateStr = (s: string) => {
   return new Date(y, m - 1, d);
 };
 
+const calcNotifyAt = (
+  dateStr: string,
+  hoursBefore: number,
+  timeType: "normal" | "allDay" | "pending",
+  startTimeStr?: string
+) => {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  let targetDate: Date;
+
+  if (timeType === "normal" && startTimeStr) {
+    const [hh, mm] = startTimeStr.split(":").map(Number);
+    targetDate = new Date(y, m - 1, d, hh || 0, mm || 0, 0, 0);
+  } else {
+    targetDate = new Date(y, m - 1, d, 9, 0, 0, 0);
+  }
+
+  return new Date(targetDate.getTime() - Number(hoursBefore) * 60 * 60 * 1000);
+};
+
 export default function Home() {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
@@ -284,7 +303,7 @@ export default function Home() {
     setShowModal(true);
   };
 
-  const handleSaveEvent = async (e: React.FormEvent) => {
+const handleSaveEvent = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim() || !user) return;
 
@@ -305,16 +324,21 @@ export default function Home() {
 
     try {
       if (editingEventId) {
-        // 編集時はnotifyAtも再計算
-        // （簡易的に日付ベースで再計算）
-        const eventDoc = events.find(ev => ev.id === editingEventId);
-        const targetDateStr = eventDoc ? eventDoc.date : `${year}-${String(month + 1).padStart(2, "0")}-${String(selectedDay).padStart(2, "0")}`;
-        const eventTime = new Date(targetDateStr);
-        const notifyTime = new Date(eventTime.getTime() - Number(notifyHoursBefore) * 60 * 60 * 1000);
+        const eventDoc = events.find((ev) => ev.id === editingEventId);
+        const targetDateStr = eventDoc
+          ? eventDoc.date
+          : `${year}-${String(month + 1).padStart(2, "0")}-${String(selectedDay).padStart(2, "0")}`;
+        const notifyTime = calcNotifyAt(
+          targetDateStr,
+          Number(notifyHoursBefore),
+          timeType,
+          startTime
+        );
 
         await updateDoc(doc(db, "events", editingEventId), {
           ...baseData,
           notifyAt: notifyTime,
+          notified: false,
         });
       } else {
         const newData = {
@@ -340,8 +364,12 @@ export default function Home() {
           const writes: Promise<unknown>[] = [];
           while (current <= last) {
             const formattedDate = toDateStr(current);
-            const eventTime = new Date(formattedDate);
-            const notifyTime = new Date(eventTime.getTime() - Number(notifyHoursBefore) * 60 * 60 * 1000);
+            const notifyTime = calcNotifyAt(
+              formattedDate,
+              Number(notifyHoursBefore),
+              timeType,
+              startTime
+            );
 
             writes.push(
               addDoc(collection(db, "events"), {
@@ -356,8 +384,12 @@ export default function Home() {
           await Promise.all(writes);
         } else {
           const formattedDate = `${year}-${String(month + 1).padStart(2, "0")}-${String(selectedDay).padStart(2, "0")}`;
-          const eventTime = new Date(formattedDate);
-          const notifyTime = new Date(eventTime.getTime() - Number(notifyHoursBefore) * 60 * 60 * 1000);
+          const notifyTime = calcNotifyAt(
+            formattedDate,
+            Number(notifyHoursBefore),
+            timeType,
+            startTime
+          );
 
           await addDoc(collection(db, "events"), {
             ...newData,
@@ -379,7 +411,7 @@ export default function Home() {
       alert("予定の保存に失敗しました");
     }
   };
-
+         
   const handleDeleteEvent = async (id: string) => {
     try {
       await deleteDoc(doc(db, "events", id));
