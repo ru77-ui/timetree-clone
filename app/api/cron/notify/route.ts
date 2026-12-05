@@ -3,20 +3,30 @@ import { initializeApp, getApps, cert } from "firebase-admin/app";
 import { getFirestore, Timestamp } from "firebase-admin/firestore";
 import { getMessaging } from "firebase-admin/messaging";
 
-export const dynamic = "force-dynamic";
+function getAdminServices() {
+  if (!getApps().length) {
+    const projectId = process.env.FIREBASE_PROJECT_ID;
+    const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
+    const privateKey = process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, "\n");
 
-if (!getApps().length) {
-  initializeApp({
-    credential: cert({
-      projectId: process.env.FIREBASE_PROJECT_ID,
-      clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-      privateKey: process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, "\n"),
-    }),
-  });
+    if (!projectId || !clientEmail || !privateKey) {
+      throw new Error("Missing Firebase Admin environment variables");
+    }
+
+    initializeApp({
+      credential: cert({
+        projectId,
+        clientEmail,
+        privateKey,
+      }),
+    });
+  }
+
+  return {
+    adminDb: getFirestore(),
+    adminMessaging: getMessaging(),
+  };
 }
-
-const adminDb = getFirestore();
-const adminMessaging = getMessaging();
 
 export async function GET(req: NextRequest) {
   const authHeader = req.headers.get("authorization");
@@ -32,6 +42,7 @@ export async function GET(req: NextRequest) {
   }
 
   try {
+    const { adminDb, adminMessaging } = getAdminServices();
     const now = Timestamp.now();
     const snap = await adminDb
       .collection("events")
