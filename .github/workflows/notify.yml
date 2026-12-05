@@ -1,0 +1,14 @@
+name: Notify Cron
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call notify endpoint
+        run: |
+          curl -fsS "https://timetree-clone-alpha.vercel.app/api/cron/notify?secret=${{ secrets.CRON_SECRET }}"
